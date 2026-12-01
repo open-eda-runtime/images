@@ -1,0 +1,190 @@
+# syntax=docker/dockerfile:1
+# Lean Unified Open-Source PPA Runtime Image (ASAP7 + SKY130, Yosys 0.67 + 0.23, EQY, SBY, OpenSTA 3.2.0, Icarus, Z3)
+
+FROM openroad/orfs@sha256:305f9bb42a714a37d287f9755e6f9eae1f82007a54f488a87cd663caf9900422 AS orfs-donor
+
+RUN set -eu; \
+    platforms=/OpenROAD-flow-scripts/flow/platforms; \
+    mkdir -p /out/asap7 /out/sky130/sky130_fd_sc_hd/lib /out/yosys/bin /out/yosys/share; \
+    cp -a "$platforms/asap7/lib" "$platforms/asap7/verilog" /out/asap7/; \
+    find /out/asap7/lib -name '*.lib.gz' -exec sh -ec \
+        'for path do gzip -dc "$path" > "${path%.gz}"; done' sh {} +; \
+    find /out/asap7/lib -name '*.lib.gz' -delete; \
+    cp "$platforms/sky130hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib" /out/sky130/sky130_fd_sc_hd/lib/; \
+    cp "$platforms/sky130hd/cells_clkgate_hd.v" /out/sky130/sky130_fd_sc_hd/; \
+    for tool in yosys yosys-abc yosys-config yosys-filterlib yosys-smtbmc yosys-witness eqy sby; do \
+        cp "/usr/local/bin/$tool" /out/yosys/bin/; \
+    done; \
+    cp -a /usr/local/share/yosys /out/yosys/share/; \
+    sed -i 's|/usr/local/bin/wrapped-cc/g++|/usr/bin/g++|g' /out/yosys/bin/yosys-config
+
+FROM ubuntu:24.04 AS ppa-asap7-builder
+
+ARG PPA_BUILD_JOBS=2
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        autoconf automake bison ca-certificates cmake flex g++ gawk git \
+        libeigen3-dev libffi-dev libfl-dev libreadline-dev libtool make \
+        pkg-config python3 swig tcl-dev zlib1g-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/ivmai/cudd.git /src/cudd && \
+    cd /src/cudd && \
+    git checkout f54f533303640afd5dbe47a05ebeabb3066f2a25 && \
+    test "$(git rev-parse HEAD)" = "f54f533303640afd5dbe47a05ebeabb3066f2a25" && \
+    autoreconf -fi && \
+    ./configure --prefix=/opt/cudd --disable-shared --enable-static && \
+    make -j"${PPA_BUILD_JOBS}" && \
+    make install && \
+    rm -rf /src/cudd
+
+RUN git clone https://github.com/parallaxsw/OpenSTA.git /src/OpenSTA && \
+    cd /src/OpenSTA && \
+    git checkout 0cd492b73fb600ee9d5fa6f863eabdacdad0f5e0 && \
+    test "$(git rev-parse HEAD)" = "0cd492b73fb600ee9d5fa6f863eabdacdad0f5e0" && \
+    mkdir build && cd build && \
+    cmake .. -DCUDD_DIR=/opt/cudd -DCMAKE_INSTALL_PREFIX=/opt/ppa/opensta -DCMAKE_BUILD_TYPE=Release && \
+    make -j"${PPA_BUILD_JOBS}" && \
+    make install && \
+    cp /src/OpenSTA/COPYING /opt/ppa/opensta/LICENSE && \
+    git -C /src/OpenSTA log -1 --format='%H' > /opt/ppa/opensta/COMMIT && \
+    rm -rf /src/OpenSTA
+
+RUN git clone https://github.com/YosysHQ/yosys.git /src/yosys && \
+    cd /src/yosys && \
+    git checkout 7ce5011c24bc4c605578bb16576cadf79373e23f && \
+    test "$(git rev-parse HEAD)" = "7ce5011c24bc4c605578bb16576cadf79373e23f" && \
+    make config-gcc && \
+    make -j"${PPA_BUILD_JOBS}" PREFIX=/opt/ppa/yosys ENABLE_TCL=1 ENABLE_READLINE=0 ENABLE_PLUGINS=0 ENABLE_PYOSYS=0 ENABLE_LIBFFI=0 && \
+    make install PREFIX=/opt/ppa/yosys ENABLE_TCL=1 ENABLE_READLINE=0 ENABLE_PLUGINS=0 ENABLE_PYOSYS=0 ENABLE_LIBFFI=0 && \
+    cp /src/yosys/COPYING /opt/ppa/yosys/LICENSE && \
+    git -C /src/yosys log -1 --format='%H' > /opt/ppa/yosys/COMMIT && \
+    /opt/ppa/yosys/bin/yosys -V | grep -q '^Yosys 0\.23 (git sha1 7ce5011c2' && \
+    rm -rf /src/yosys
+
+FROM ubuntu:24.04 AS sky130-models
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-pip && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    cd /tmp; \
+    commit=ac7fb61f06e6470b94e8afdf7c25268f62fbd7b1; \
+    generator=7198cf647113f56041e02abf3eb623692820c5e1; \
+    curl -fsSL --retry 3 "https://github.com/google/skywater-pdk-libs-sky130_fd_sc_hd/archive/$commit.tar.gz" -o models.tar.gz; \
+    curl -fsSL --retry 3 "https://codeload.github.com/google/skywater-pdk/tar.gz/$generator" -o generator.tar.gz; \
+    printf '%s\n' \
+        'c613384ff89ea065c0d91e31db223471d7d70e546f6972c3b96f2abb8e7a8faf  models.tar.gz' \
+        '82fa372bd6a526821e8f031ddcd04eee24b68e7efc011d01dac4e91828389270  generator.tar.gz' \
+        | sha256sum -c -; \
+    mkdir -p sky130_fd_sc_hd /out/verilog /out/lib; \
+    tar -xzf models.tar.gz --strip-components=1 -C sky130_fd_sc_hd; \
+    tar -xzf generator.tar.gz --wildcards '*/scripts/python-skywater-pdk/skywater_pdk/*'; \
+    python3 -m pip install --no-cache-dir --break-system-packages dataclasses-json==0.6.7; \
+    PYTHONPATH="/tmp/skywater-pdk-$generator/scripts/python-skywater-pdk" \
+        python3 -c 'from skywater_pdk.liberty import main; raise SystemExit(main())' \
+        -o /out/lib sky130_fd_sc_hd ss_100C_1v60 ff_n40C_1v95; \
+    for corner in ss_100C_1v60 ff_n40C_1v95; do \
+        lib="/out/lib/sky130_fd_sc_hd__${corner}.lib"; \
+        awk ' \
+            depth || /^[[:space:]]*ccsn_[[:alnum:]_]+[[:space:]]*\(.*\)[[:space:]]*\{/ { \
+                line = $0; \
+                gsub(/"([^"\\]|\\.)*"/, "", line); \
+                depth += gsub(/\{/, "", line) - gsub(/\}/, "", line); \
+                next; \
+            } \
+            { print } \
+            END { if (depth != 0) exit 1 } \
+        ' "$lib" > "$lib.nldm"; \
+        mv "$lib.nldm" "$lib"; \
+        ln -s "${lib##*/}" "/out/lib/${corner}.lib"; \
+    done; \
+    ! grep -q 'ccsn_' /out/lib/*.lib || { echo 'Unexpected SKY130 CCS noise data' >&2; exit 1; }; \
+    cd sky130_fd_sc_hd; \
+    find cells models -name '*.v' -type f -exec cp -t /out/verilog {} +; \
+    find /out/verilog -name '*.v' -exec sed -i -E \
+        's@^([[:space:]]*`include[[:space:]]+")[^"]*/([^"/]+")@\1\2@' {} +; \
+    for model in /out/verilog/sky130_fd_sc_hd__*_[0-9]*.v; do \
+        variant=${model##*/}; variant=${variant%.v}; \
+        sed -i "/^\`include \"${variant%_*}\\.v\"\$/d" "$model"; \
+    done; \
+    cp LICENSE /out/LICENSE; \
+    printf '%s\n' "$commit" > /out/COMMIT
+
+FROM ubuntu:24.04 AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/open-eda-runtime/images"
+LABEL org.opencontainers.image.description="Lean unified open-source PPA runtime (ASAP7, SKY130 HD, Yosys 0.67 + 0.23, EQY, SBY, OpenSTA 3.2.0, Icarus Verilog, Z3, cocotb)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    VIRTUAL_ENV= \
+    PATH=/opt/ppa/opensta/bin:/opt/iverilog/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+USER root
+WORKDIR /workspace
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev \
+        g++ make perl \
+        git curl ca-certificates tree tmux asciinema util-linux \
+        iverilog \
+        tcl libtcl8.6 zlib1g libreadline8t64 python3-click z3 && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    find /usr/lib/python3.12 -name __pycache__ -type d -prune -exec rm -rf {} +
+
+COPY --from=ppa-asap7-builder /opt/ppa/ /opt/ppa/
+COPY --from=orfs-donor /out/yosys/ /opt/ppa/yosys-0.67/
+COPY --from=orfs-donor /out/asap7/ /opt/pdk/asap7/
+COPY --from=orfs-donor /out/sky130/ /opt/pdk/sky130/
+COPY --from=sky130-models /out/ /opt/pdk/sky130/sky130_fd_sc_hd/
+
+RUN set -eu; \
+    mkdir -p /opt/iverilog/bin /opt/ppa-sim/bin /opt/ppa-sim/sky130/cells \
+        /logs/agent /logs/verifier /verifier /rundir/.cache; \
+    ln -s yosys /opt/ppa/yosys-0.23; \
+    for tool in yosys yosys-abc yosys-config yosys-filterlib yosys-smtbmc yosys-witness eqy sby; do \
+        ln -s "/opt/ppa/yosys-0.67/bin/$tool" "/usr/local/bin/$tool"; \
+    done; \
+    ln -s /opt/ppa/yosys-0.67/share/yosys /usr/local/share/yosys; \
+    ln -s /opt/ppa/opensta/bin/sta /usr/local/bin/sta; \
+    for tool in iverilog vvp; do \
+        ln -s "/usr/bin/$tool" "/opt/iverilog/bin/$tool"; \
+        ln -s "/usr/bin/$tool" "/opt/ppa-sim/bin/$tool"; \
+    done; \
+    sky130=/opt/pdk/sky130/sky130_fd_sc_hd; \
+    ln -s "$sky130/verilog" /opt/ppa-sim/models; \
+    ln -s "$sky130/verilog" /opt/ppa-sim/sky130/cells/all; \
+    ln -s ../cells_clkgate_hd.v "$sky130/lib/cells_clkgate_hd.v"; \
+    donor=openroad/orfs@sha256:305f9bb42a714a37d287f9755e6f9eae1f82007a54f488a87cd663caf9900422; \
+    asap7_license_commit=9bbd203029de4e8148fda620ade83cb902d1a8a9; \
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/The-OpenROAD-Project/asap7/$asap7_license_commit/LICENSE" -o /opt/pdk/asap7/LICENSE; \
+    printf '%s\n' 'df0c04b7633a00c037310e9b7ee66d77edeb9c5be23879a3bad449f5bec140f6  /opt/pdk/asap7/LICENSE' | sha256sum -c -; \
+    test -s /opt/pdk/asap7/LICENSE; \
+    printf '%s\n' "$donor flow/platforms/asap7" \
+        "The-OpenROAD-Project/asap7 $asap7_license_commit (LICENSE)" > /opt/pdk/asap7/SOURCE; \
+    printf '%s\n' "$donor flow/platforms/sky130hd (TT Liberty and clock gate)" \
+        "google/skywater-pdk-libs-sky130_fd_sc_hd $(cat "$sky130/COMMIT") (SS/FF Liberty and simulation models)" \
+        "google/skywater-pdk 7198cf647113f56041e02abf3eb623692820c5e1 (Liberty generator)" > /opt/pdk/sky130/SOURCE; \
+    deps=$(ldd /opt/ppa/yosys/bin/yosys /opt/ppa/yosys/bin/yosys-abc \
+        /usr/local/bin/yosys /usr/local/bin/yosys-abc /usr/local/bin/yosys-filterlib \
+        /usr/local/bin/sta /usr/bin/iverilog /usr/bin/vvp); \
+    if printf '%s\n' "$deps" | grep 'not found'; then exit 1; fi; \
+    /opt/ppa/yosys/bin/yosys -V | grep '^Yosys 0\.23 (git sha1 7ce5011c2'; \
+    yosys -V | grep '^Yosys 0\.67 (git sha1 2d1509d1b'; \
+    yosys -Q -T -p 'help read_slang' | grep 'Read SystemVerilog sources'; \
+    eqy --version | grep -Fx 'EQY v0.67'; \
+    sby --version | grep -Fx 'SBY v0.67'; \
+    sta -version | grep -Fx '3.2.0'
+
+RUN python3 -m pip install --no-cache-dir "cocotb==2.0.1" pytest==8.4.2 pytest-json-ctrf==0.3.5 requests==2.34.2
+
+ENTRYPOINT []
+CMD ["sleep", "infinity"]

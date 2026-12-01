@@ -1,0 +1,96 @@
+# syntax=docker/dockerfile:1
+# Open-Source PPA ASAP7/SG13G2 Runtime Image (Yosys 0.23, OpenSTA 3.2.0, Icarus Verilog, cocotb)
+
+FROM ubuntu:24.04 AS ppa-tools-builder
+
+ARG PPA_BUILD_JOBS=2
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        autoconf automake bison ca-certificates cmake flex g++ gawk git \
+        libeigen3-dev libffi-dev libfl-dev libreadline-dev libtool make \
+        pkg-config python3 swig tcl-dev zlib1g-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/ivmai/cudd.git /src/cudd && \
+    cd /src/cudd && \
+    git checkout f54f533303640afd5dbe47a05ebeabb3066f2a25 && \
+    test "$(git rev-parse HEAD)" = "f54f533303640afd5dbe47a05ebeabb3066f2a25" && \
+    autoreconf -fi && \
+    ./configure --prefix=/opt/cudd --disable-shared --enable-static && \
+    make -j"${PPA_BUILD_JOBS}" && \
+    make install && \
+    rm -rf /src/cudd
+
+RUN git clone https://github.com/parallaxsw/OpenSTA.git /src/OpenSTA && \
+    cd /src/OpenSTA && \
+    git checkout 0cd492b73fb600ee9d5fa6f863eabdacdad0f5e0 && \
+    test "$(git rev-parse HEAD)" = "0cd492b73fb600ee9d5fa6f863eabdacdad0f5e0" && \
+    mkdir build && cd build && \
+    cmake .. -DCUDD_DIR=/opt/cudd -DCMAKE_INSTALL_PREFIX=/opt/ppa/opensta -DCMAKE_BUILD_TYPE=Release && \
+    make -j"${PPA_BUILD_JOBS}" && \
+    make install && \
+    cp /src/OpenSTA/COPYING /opt/ppa/opensta/LICENSE && \
+    git -C /src/OpenSTA log -1 --format='%H' > /opt/ppa/opensta/COMMIT && \
+    rm -rf /src/OpenSTA
+
+RUN git clone https://github.com/YosysHQ/yosys.git /src/yosys && \
+    cd /src/yosys && \
+    git checkout 7ce5011c24bc4c605578bb16576cadf79373e23f && \
+    test "$(git rev-parse HEAD)" = "7ce5011c24bc4c605578bb16576cadf79373e23f" && \
+    make config-gcc && \
+    make -j"${PPA_BUILD_JOBS}" PREFIX=/opt/ppa/yosys ENABLE_TCL=1 ENABLE_READLINE=0 ENABLE_PLUGINS=0 ENABLE_PYOSYS=0 ENABLE_LIBFFI=0 && \
+    make install PREFIX=/opt/ppa/yosys ENABLE_TCL=1 ENABLE_READLINE=0 ENABLE_PLUGINS=0 ENABLE_PYOSYS=0 ENABLE_LIBFFI=0 && \
+    cp /src/yosys/COPYING /opt/ppa/yosys/LICENSE && \
+    git -C /src/yosys log -1 --format='%H' > /opt/ppa/yosys/COMMIT && \
+    /opt/ppa/yosys/bin/yosys -V | grep -q '^Yosys 0\.23 (git sha1 7ce5011c2' && \
+    rm -rf /src/yosys
+
+FROM ubuntu:24.04 AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/open-eda-runtime/images"
+LABEL org.opencontainers.image.description="Open-source PPA ASAP7/SG13G2 runtime (Yosys 0.23, OpenSTA 3.2.0, Icarus Verilog, cocotb)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    VIRTUAL_ENV=
+
+USER root
+WORKDIR /workspace
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev \
+        g++ make perl \
+        git curl ca-certificates tree tmux asciinema util-linux \
+        iverilog \
+        tcl libtcl8.6 zlib1g && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    find /usr/lib/python3.12 -name __pycache__ -type d -prune -exec rm -rf {} +
+
+COPY --from=ppa-tools-builder /opt/ppa /opt/ppa
+
+RUN set -eu; \
+    mkdir -p /opt/iverilog/bin /opt/ppa-sim/bin /workspace /logs/agent /logs/verifier /verifier /rundir/.cache; \
+    ln -sfn yosys /opt/ppa/yosys-0.23; \
+    ln -sfn /opt/ppa/opensta/bin/sta /usr/local/bin/sta; \
+    for tool in iverilog vvp; do \
+        ln -sfn "/usr/bin/$tool" "/opt/iverilog/bin/$tool"; \
+        ln -sfn "/usr/bin/$tool" "/opt/ppa-sim/bin/$tool"; \
+    done; \
+    deps=$(ldd /opt/ppa/yosys/bin/yosys /opt/ppa/yosys/bin/yosys-abc /opt/ppa/opensta/bin/sta /usr/bin/iverilog /usr/bin/vvp); \
+    if printf '%s\n' "$deps" | grep 'not found'; then exit 1; fi; \
+    /opt/ppa/yosys/bin/yosys -V | grep '^Yosys 0\.23 (git sha1 7ce5011c2'; \
+    /opt/ppa/opensta/bin/sta -version | grep -Fx '3.2.0'
+
+ENV PATH=/opt/ppa/yosys/bin:/opt/ppa/opensta/bin:/opt/iverilog/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN python3 -m pip install --no-cache-dir "cocotb==2.0.1" pytest==8.4.2 pytest-json-ctrf==0.3.5 requests==2.34.2
+
+ENTRYPOINT []
+CMD ["sleep", "infinity"]

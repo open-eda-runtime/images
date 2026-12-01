@@ -1,0 +1,97 @@
+# syntax=docker/dockerfile:1
+# Open-Source HDL Runtime Image (Verilator 5.036, Icarus Verilog, GHDL, Yosys, nextpnr, OpenSTA 2.2.0, cocotb)
+
+FROM ubuntu:24.04 AS verilator-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        git autoconf flex bison libfl-dev python3 make g++ perl help2man ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/verilator/verilator /tmp/verilator && \
+    cd /tmp/verilator && \
+    git checkout v5.036 && \
+    autoconf && \
+    ./configure && \
+    make -j2 && \
+    make install && \
+    rm -rf /tmp/verilator
+
+FROM ubuntu:24.04 AS opensta-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential cmake flex bison swig tcl-dev zlib1g-dev curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+RUN curl -fsSL https://codeload.github.com/The-OpenROAD-Project/OpenSTA/tar.gz/02b129d48fbefb57d08f4bc412700ddfa24a159b \
+        -o OpenSTA.tar.gz && \
+    echo 'a5dcf94465d3f149a0c23ef78a5d1b09f727f100fd34374ffaf4cc34d45764ba  OpenSTA.tar.gz' | sha256sum -c - && \
+    tar -xzf OpenSTA.tar.gz && \
+    sed -i 's/find_package(SWIG REQUIRED 3.0)/find_package(SWIG 3.0 REQUIRED)/' \
+        OpenSTA-02b129d48fbefb57d08f4bc412700ddfa24a159b/CMakeLists.txt && \
+    cmake -S OpenSTA-02b129d48fbefb57d08f4bc412700ddfa24a159b -B build \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF && \
+    cmake --build build --parallel 2 && \
+    strip OpenSTA-02b129d48fbefb57d08f4bc412700ddfa24a159b/app/sta && \
+    mkdir -p /out/bin /out/share/doc/opensta && \
+    cp OpenSTA-02b129d48fbefb57d08f4bc412700ddfa24a159b/app/sta /out/bin/sta && \
+    cp OpenSTA.tar.gz OpenSTA-02b129d48fbefb57d08f4bc412700ddfa24a159b/LICENSE /out/share/doc/opensta/ && \
+    printf '%s\n' \
+        'OpenSTA v2.2.0' \
+        'Source commit: 02b129d48fbefb57d08f4bc412700ddfa24a159b' \
+        'Archive SHA256: a5dcf94465d3f149a0c23ef78a5d1b09f727f100fd34374ffaf4cc34d45764ba' \
+        'CMake edit: find_package(SWIG REQUIRED 3.0) -> find_package(SWIG 3.0 REQUIRED)' \
+        'Build: cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF; cmake --build build --parallel 2' \
+        'Optional CUDD support: disabled (not installed)' \
+        > /out/share/doc/opensta/BUILD-INFO.txt
+
+FROM ubuntu:24.04 AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/open-eda-runtime/images"
+LABEL org.opencontainers.image.description="Open-source HDL simulation and synthesis runtime (Verilator 5.036, Icarus Verilog, GHDL, Yosys, nextpnr, OpenSTA 2.2.0, cocotb)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1
+
+USER root
+WORKDIR /workspace
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev \
+        g++ make perl \
+        git curl ca-certificates tree tmux asciinema util-linux \
+        iverilog \
+        ghdl \
+        yosys \
+        nextpnr-ice40 \
+        nextpnr-ecp5 \
+        libtcl8.6 zlib1g && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /workspace /logs /logs/agent /logs/verifier /verifier /rundir/.cache
+
+COPY --from=verilator-builder /usr/local/bin/verilator     /usr/local/bin/verilator
+COPY --from=verilator-builder /usr/local/bin/verilator_bin /usr/local/bin/verilator_bin
+COPY --from=verilator-builder /usr/local/share/verilator   /usr/local/share/verilator
+COPY --from=opensta-builder /out/ /usr/local/
+
+RUN python3 -m pip install --no-cache-dir "cocotb==2.0.1" pytest==8.4.2 pytest-json-ctrf==0.3.5 requests==2.34.2 && \
+    verilator --version && \
+    iverilog -V | head -n 1 && \
+    ghdl --version | head -n 1 && \
+    yosys -V && \
+    sta -version
+
+ENTRYPOINT []
+CMD ["sleep", "infinity"]
