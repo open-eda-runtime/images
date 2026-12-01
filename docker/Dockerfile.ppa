@@ -5,8 +5,7 @@ FROM openroad/orfs@sha256:305f9bb42a714a37d287f9755e6f9eae1f82007a54f488a87cd663
 
 RUN set -eu; \
     platforms=/OpenROAD-flow-scripts/flow/platforms; \
-    mkdir -p /out/asap7 /out/sky130/sky130_fd_sc_hd/lib /out/yosys/bin /out/yosys/share /out/openroad/bin; \
-    cp /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad /out/openroad/bin/openroad; \
+    mkdir -p /out/asap7 /out/sky130/sky130_fd_sc_hd/lib /out/yosys/bin /out/yosys/share; \
     cp -a "$platforms/asap7/lib" "$platforms/asap7/verilog" /out/asap7/; \
     find /out/asap7/lib -name '*.lib.gz' -exec sh -ec \
         'for path do gzip -dc "$path" > "${path%.gz}"; done' sh {} +; \
@@ -114,6 +113,20 @@ RUN set -eu; \
     cp LICENSE /out/LICENSE; \
     printf '%s\n' "$commit" > /out/COMMIT
 
+FROM openroad/flow-ubuntu24.04-builder@sha256:cf85a44feb53108f85e137435223200398aba2b94d84404e4107c821ee97940f AS openroad-donor
+
+RUN set -eu; \
+    mkdir -p /out/openroad/bin /out/openroad/lib; \
+    bin=/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad; \
+    cp "$bin" /out/openroad/bin/openroad; \
+    ldd "$bin" | awk '/=> \// {print $3}' | sort -u | while IFS= read -r lib; do \
+        base=$(basename "$lib"); \
+        case "$base" in \
+            libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libresolv.so*|libgcc_s.so*|libstdc++.so*|ld-linux*) continue ;; \
+        esac; \
+        cp -L "$lib" "/out/openroad/lib/$base"; \
+    done
+
 FROM ubuntu:24.04 AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/open-eda-runtime/images"
@@ -149,9 +162,12 @@ COPY --from=orfs-donor /out/yosys/ /opt/ppa/yosys-0.67/
 COPY --from=orfs-donor /out/asap7/ /opt/pdk/asap7/
 COPY --from=orfs-donor /out/sky130/ /opt/pdk/sky130/
 COPY --from=sky130-models /out/ /opt/pdk/sky130/sky130_fd_sc_hd/
-COPY --from=orfs-donor /out/openroad/bin/openroad /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad
+COPY --from=openroad-donor /out/openroad/bin/openroad /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad
+COPY --from=openroad-donor /out/openroad/lib/ /opt/openroad/lib/
 
 RUN set -eu; \
+    echo /opt/openroad/lib > /etc/ld.so.conf.d/openroad.conf; \
+    ldconfig; \
     mkdir -p /opt/iverilog/bin /opt/ppa-sim/bin /opt/ppa-sim/sky130/cells \
         /logs/agent /logs/verifier /verifier /rundir/.cache; \
     ln -s yosys /opt/ppa/yosys-0.23; \
