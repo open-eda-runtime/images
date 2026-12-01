@@ -5,7 +5,8 @@ FROM openroad/orfs@sha256:305f9bb42a714a37d287f9755e6f9eae1f82007a54f488a87cd663
 
 RUN set -eu; \
     platforms=/OpenROAD-flow-scripts/flow/platforms; \
-    mkdir -p /out/asap7 /out/sky130/sky130_fd_sc_hd/lib /out/yosys/bin /out/yosys/share; \
+    mkdir -p /out/asap7 /out/sky130/sky130_fd_sc_hd/lib /out/yosys/bin /out/yosys/share /out/openroad/bin; \
+    cp "$(command -v openroad)" /out/openroad/bin/openroad; \
     cp -a "$platforms/asap7/lib" "$platforms/asap7/verilog" /out/asap7/; \
     find /out/asap7/lib -name '*.lib.gz' -exec sh -ec \
         'for path do gzip -dc "$path" > "${path%.gz}"; done' sh {} +; \
@@ -48,7 +49,7 @@ RUN git clone https://github.com/parallaxsw/OpenSTA.git /src/OpenSTA && \
     cmake .. -DCUDD_DIR=/opt/cudd -DCMAKE_INSTALL_PREFIX=/opt/ppa/opensta -DCMAKE_BUILD_TYPE=Release && \
     make -j"${PPA_BUILD_JOBS}" && \
     make install && \
-    cp /src/OpenSTA/COPYING /opt/ppa/opensta/LICENSE && \
+    cp /src/OpenSTA/LICENSE /opt/ppa/opensta/LICENSE && \
     git -C /src/OpenSTA log -1 --format='%H' > /opt/ppa/opensta/COMMIT && \
     rm -rf /src/OpenSTA
 
@@ -136,7 +137,10 @@ RUN apt-get update && \
         g++ make perl \
         git curl ca-certificates tree tmux asciinema util-linux \
         iverilog \
-        tcl libtcl8.6 zlib1g libreadline8t64 python3-click z3 && \
+        tcl libtcl8.6 zlib1g libreadline8t64 libffi8 libstdc++6 libgcc-s1 python3-click z3 \
+        libdbus-1-3 libfontconfig1 libsm6 libx11-xcb1 \
+        libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-randr0 \
+        libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxkbcommon-x11-0 && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
     find /usr/lib/python3.12 -name __pycache__ -type d -prune -exec rm -rf {} +
 
@@ -145,6 +149,7 @@ COPY --from=orfs-donor /out/yosys/ /opt/ppa/yosys-0.67/
 COPY --from=orfs-donor /out/asap7/ /opt/pdk/asap7/
 COPY --from=orfs-donor /out/sky130/ /opt/pdk/sky130/
 COPY --from=sky130-models /out/ /opt/pdk/sky130/sky130_fd_sc_hd/
+COPY --from=orfs-donor /out/openroad/bin/openroad /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad
 
 RUN set -eu; \
     mkdir -p /opt/iverilog/bin /opt/ppa-sim/bin /opt/ppa-sim/sky130/cells \
@@ -155,6 +160,8 @@ RUN set -eu; \
     done; \
     ln -s /opt/ppa/yosys-0.67/share/yosys /usr/local/share/yosys; \
     ln -s /opt/ppa/opensta/bin/sta /usr/local/bin/sta; \
+    ln -s /opt/ppa/opensta/bin/sta /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/sta; \
+    ln -s /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad /usr/local/bin/openroad; \
     for tool in iverilog vvp; do \
         ln -s "/usr/bin/$tool" "/opt/iverilog/bin/$tool"; \
         ln -s "/usr/bin/$tool" "/opt/ppa-sim/bin/$tool"; \
@@ -175,14 +182,15 @@ RUN set -eu; \
         "google/skywater-pdk 7198cf647113f56041e02abf3eb623692820c5e1 (Liberty generator)" > /opt/pdk/sky130/SOURCE; \
     deps=$(ldd /opt/ppa/yosys/bin/yosys /opt/ppa/yosys/bin/yosys-abc \
         /usr/local/bin/yosys /usr/local/bin/yosys-abc /usr/local/bin/yosys-filterlib \
-        /usr/local/bin/sta /usr/bin/iverilog /usr/bin/vvp); \
+        /usr/local/bin/sta /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad /usr/bin/iverilog /usr/bin/vvp); \
     if printf '%s\n' "$deps" | grep 'not found'; then exit 1; fi; \
     /opt/ppa/yosys/bin/yosys -V | grep '^Yosys 0\.23 (git sha1 7ce5011c2'; \
     yosys -V | grep '^Yosys 0\.67 (git sha1 2d1509d1b'; \
     yosys -Q -T -p 'help read_slang' | grep 'Read SystemVerilog sources'; \
     eqy --version | grep -Fx 'EQY v0.67'; \
     sby --version | grep -Fx 'SBY v0.67'; \
-    sta -version | grep -Fx '3.2.0'
+    sta -version | grep -Fx '3.2.0'; \
+    openroad -no_init -exit /dev/null
 
 RUN python3 -m pip install --no-cache-dir "cocotb==2.0.1" pytest==8.4.2 pytest-json-ctrf==0.3.5 requests==2.34.2
 
