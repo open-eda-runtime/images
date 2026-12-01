@@ -6,7 +6,7 @@ FROM openroad/orfs@sha256:305f9bb42a714a37d287f9755e6f9eae1f82007a54f488a87cd663
 RUN set -eu; \
     platforms=/OpenROAD-flow-scripts/flow/platforms; \
     mkdir -p /out/asap7 /out/sky130/sky130_fd_sc_hd/lib /out/yosys/bin /out/yosys/share /out/openroad/bin; \
-    cp "$(command -v openroad)" /out/openroad/bin/openroad; \
+    cp /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad /out/openroad/bin/openroad; \
     cp -a "$platforms/asap7/lib" "$platforms/asap7/verilog" /out/asap7/; \
     find /out/asap7/lib -name '*.lib.gz' -exec sh -ec \
         'for path do gzip -dc "$path" > "${path%.gz}"; done' sh {} +; \
